@@ -5,6 +5,7 @@ import { radioRoutes } from "../../shared/modules/radio/radio.router";
 import { recordRoutes } from "../../shared/modules/record/record.router";
 import { fileRoutes } from "../../shared/modules/file/file.router";
 import { settingsRoutes, appRoutes } from "../../shared/modules/settings/settings.router";
+import { webhookRoutes } from "../../shared/modules/webhook/webhook.router";
 
 import { createClient } from "../lib/create-client";
 
@@ -16,4 +17,5 @@ export const RecordRouter = createClient(recordRoutes);
 export const FileRouter = createClient(fileRoutes);
 export const SettingsRouter = createClient(settingsRoutes);
 export const AppRouter = createClient(appRoutes);
+export const WebhookRouter = createClient(webhookRoutes);
 

@@ -290,6 +290,11 @@ const Component = () => {
         }
 
         setFieldErrors({});
+        const itemId = localStorage.getItem("item_id");
+        const itemCode = localStorage.getItem("code") || "";
+        if (itemId && itemCode) {
+            await RecordRouter.complete({ item_id: itemId, code: itemCode });
+        }
         if (formTheme?.style === "classic") {
             setSubmitted(true);
             window.scrollTo({ top: 0, behavior: "smooth" });
