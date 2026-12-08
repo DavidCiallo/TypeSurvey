@@ -142,6 +142,34 @@ export class RecordSubmitResponse implements BaseResponse<{}> {
     }
 }
 
+export class RecordCompleteRequest implements BaseRequest {
+    public auth?: string;
+    public item_id: string;
+    public code?: string;
+
+    constructor(origin: Partial<RecordCompleteRequest>) {
+        if (!origin.item_id) throw new Error("Item ID is required");
+        origin.auth && (this.auth = origin.auth);
+        this.item_id = origin.item_id;
+        if (origin.code) this.code = origin.code;
+    }
+
+    static self(unsafe: RecordCompleteRequest) {
+        return new RecordCompleteRequest(unsafe);
+    }
+}
+
+export class RecordCompleteResponse implements BaseResponse<{ submitted: boolean }> {
+    public success: boolean;
+    public message?: string;
+    public data?: { submitted: boolean };
+    constructor(origin: RecordCompleteResponse) {
+        this.success = origin.success;
+        this.message = origin.message;
+        this.data = origin.data;
+    }
+}
+
 export class RecordAllRequest implements BaseRequest {
     public auth?: string;
     public form_name: string;

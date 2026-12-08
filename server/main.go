@@ -42,10 +42,17 @@ func registerRoutes() {
 	// fill page is anonymous; they are gated by the per-item access code.
 	route("/api/record/history", policyPublic, false, recordHistory)
 	route("/api/record/submit", policyPublic, true, recordSubmit)
+	route("/api/record/complete", policyPublic, false, recordComplete)
 	route("/api/record/all", policyUser, true, recordAll)
 	route("/api/record/del", policyUser, false, recordDel)
 	route("/api/record/note", policyUser, false, recordNote)
 	route("/api/record/note/del", policyUser, false, recordNoteDel)
+
+	// webhook (admin only)
+	route("/api/webhook/list", policyAdmin, false, webhookList)
+	route("/api/webhook/save", policyAdmin, false, webhookSave)
+	route("/api/webhook/del", policyAdmin, false, webhookDel)
+	route("/api/webhook/test", policyAdmin, false, webhookTest)
 
 	// file (file.router.ts) — authenticated: these parse uploads and write
 	// records into the database.

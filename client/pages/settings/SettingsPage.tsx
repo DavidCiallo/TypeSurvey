@@ -7,6 +7,7 @@ import { Skeleton } from "@/client/components/ui/skeleton";
 import { Locale } from "../../methods/locale";
 import { SettingsRouter, AppRouter } from "../../api/instance";
 import { toast } from "../../methods/notify";
+import { WebhookPanel } from "./WebhookPanel";
 
 interface SettingsEntry {
     key: string;
@@ -148,6 +149,7 @@ export default function SettingsPage() {
                             {locale.SaveSettings}
                         </Button>
                     </div>
+                    <WebhookPanel />
                 </>
             )}
         </div>

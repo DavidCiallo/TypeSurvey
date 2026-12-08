@@ -1,15 +1,83 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2 } from "lucide-react";
+import { CheckCircle2, Copy } from "lucide-react";
 import { Button } from "@/client/components/ui/button";
 import { FormFieldImpl, FormTheme, RecordImpl } from "../../../shared/impl";
 import { RecordRouter } from "../../api/instance";
 import CheckModal from "./CheckModal";
 import { toast } from "../../methods/notify";
 import { Locale } from "../../methods/locale";
+import { copytext } from "../../methods/text";
 import { parseRadioValue, renderControl } from "./Control";
 
 const INPUT_TYPES = ["text", "email", "password", "textarea", "number", "date"];
 const DECORATIVE_TYPES = ["notice", "divider"];
+
+function draftStorageKey(entryId: string) {
+    return `ts_draft:${entryId}`;
+}
+
+function draftCookieName(entryId: string) {
+    return `ts_draft_${entryId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+}
+
+function readCookie(name: string): string {
+    const prefix = `${name}=`;
+    for (const part of document.cookie.split(";")) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(prefix)) {
+            return decodeURIComponent(trimmed.slice(prefix.length));
+        }
+    }
+    return "";
+}
+
+function readSavedDraft(entryId: string): { item_id?: string; code?: string } {
+    try {
+        const raw = localStorage.getItem(draftStorageKey(entryId));
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.item_id && parsed?.code) {
+                return { item_id: String(parsed.item_id), code: String(parsed.code) };
+            }
+        }
+    } catch {}
+
+    try {
+        const ck = readCookie(draftCookieName(entryId));
+        if (ck && ck.includes(".")) {
+            const [item_id, code] = ck.split(".");
+            if (item_id && code) return { item_id, code };
+        }
+    } catch {}
+
+    // One-time fallback to legacy unscoped localStorage keys only when they belonged to this exact entry
+    try {
+        if (localStorage.getItem("entry_id") === entryId) {
+            const legacyItem = localStorage.getItem("item_id") || undefined;
+            const legacyCode = localStorage.getItem("code") || undefined;
+            if (legacyItem && legacyCode) {
+                return { item_id: legacyItem, code: legacyCode };
+            }
+        }
+    } catch {}
+
+    return {};
+}
+
+function writeSavedDraft(entryId: string, item_id: string, code: string) {
+    try {
+        localStorage.setItem(draftStorageKey(entryId), JSON.stringify({ item_id, code }));
+    } catch {}
+    try {
+        const encoded = encodeURIComponent(`${item_id}.${code}`);
+        document.cookie = `${draftCookieName(entryId)}=${encoded}; path=/; max-age=${60 * 60 * 24 * 30}; SameSite=Lax`;
+    } catch {}
+}
+
+function readHashCode(): string {
+    const match = /^#code:([0-9A-Za-z]{4})$/.exec(window.location.hash.trim());
+    return match ? match[1] : "";
+}
 
 interface FieldRow {
     key: string;
@@ -38,6 +106,9 @@ const Component = () => {
         }
     }
 
+    const entryIdRef = useRef<string>("");
+    const itemIdRef = useRef<string>("");
+    const codeRef = useRef<string>("");
     const timers = useRef<{ [field_id: string]: ReturnType<typeof setTimeout> }>({});
     const pendingValues = useRef<{ [field_id: string]: number | string | boolean }>({});
 
@@ -55,11 +126,16 @@ const Component = () => {
         if (form_name) document.title = theme?.headline || form_name;
     }
 
-    async function loadRecord(code: string) {
-        const id = localStorage.getItem("entry_id");
+    async function loadRecord(inputCode: string) {
+        const id = entryIdRef.current;
         if (!id) return;
-        const item_id = localStorage.getItem("item_id") || undefined;
-        const { success, data, message } = await RecordRouter.history({ id, code, item_id });
+        const saved = readSavedDraft(id);
+        const effectiveCode = inputCode || saved.code || "";
+        const { success, data, message } = await RecordRouter.history({
+            id,
+            code: effectiveCode,
+            item_id: saved.item_id,
+        });
         if (!success || !data) {
             toast({ title: message === "链接已过期" ? locale.LinkExpired : message, color: "danger" });
             setCode("");
@@ -67,14 +143,15 @@ const Component = () => {
             return;
         }
         const { form_name, form_theme, fields, records, item_id: newItemId, code: newCode } = data;
+        itemIdRef.current = newItemId;
+        codeRef.current = newCode;
+        writeSavedDraft(id, newItemId, newCode);
         setAuthData(form_name, fields, records, form_theme);
-        localStorage.setItem("item_id", newItemId);
-        localStorage.setItem("code", newCode);
     }
 
     const doSubmit = useCallback(
         async (field_id: string, field_value: number | string | boolean) => {
-            const item_id = localStorage.getItem("item_id");
+            const item_id = itemIdRef.current;
             if (!item_id) {
                 toast({ title: locale.ToastErrorSubmit, color: "danger" });
                 return;
@@ -114,7 +191,7 @@ const Component = () => {
         });
 
         // Update local state immediately so validation/progress stay in sync
-        const item_id = localStorage.getItem("item_id") || "";
+        const item_id = itemIdRef.current;
         setRecords((prev) => {
             const exist = prev.find((i) => i.field_id === field_id);
             if (exist) {
@@ -143,8 +220,36 @@ const Component = () => {
                 color: "danger",
             });
         }
-        localStorage.setItem("entry_id", id);
-        loadRecord(localStorage.getItem("code") || "");
+        entryIdRef.current = id;
+        const hashCode = readHashCode();
+        loadRecord(hashCode);
+
+        // Flush any debounced inputs before tab close / refresh so the last keystrokes are never lost.
+        const flushPendingKeepalive = () => {
+            const item_id = itemIdRef.current;
+            if (!item_id) return;
+            const entries = Object.entries(pendingValues.current);
+            if (entries.length === 0) return;
+            for (const [fid, val] of entries) {
+                if (timers.current[fid]) clearTimeout(timers.current[fid]);
+                delete pendingValues.current[fid];
+                fetch("/api/record/submit", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ item_id, field_id: fid, field_value: val }),
+                    keepalive: true,
+                }).catch(() => {});
+            }
+        };
+        const onVisChange = () => {
+            if (document.visibilityState === "hidden") flushPendingKeepalive();
+        };
+        window.addEventListener("pagehide", flushPendingKeepalive);
+        document.addEventListener("visibilitychange", onVisChange);
+        return () => {
+            window.removeEventListener("pagehide", flushPendingKeepalive);
+            document.removeEventListener("visibilitychange", onVisChange);
+        };
     }, []);
 
     useEffect(() => {
@@ -290,6 +395,11 @@ const Component = () => {
         }
 
         setFieldErrors({});
+        const itemId = itemIdRef.current;
+        const itemCode = codeRef.current;
+        if (itemId && itemCode) {
+            await RecordRouter.complete({ item_id: itemId, code: itemCode });
+        }
         if (formTheme?.style === "classic") {
             setSubmitted(true);
             window.scrollTo({ top: 0, behavior: "smooth" });
@@ -379,14 +489,30 @@ const Component = () => {
                             <p className="mt-2 max-w-md text-sm text-[#666666]">
                                 您的资料已安全保存。如需核对或修改已填内容，可随时点击下方按钮返回表单修改。
                             </p>
-                            <button
-                                type="button"
-                                onClick={() => setSubmitted(false)}
-                                className="mt-8 rounded-[3px] border px-6 py-2 text-sm font-medium transition-opacity hover:opacity-85"
-                                style={{ borderColor: themeColor, color: themeColor }}
-                            >
-                                返回查看 / 修改内容
-                            </button>
+                            <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+                                <button
+                                    type="button"
+                                    onClick={() => setSubmitted(false)}
+                                    className="cursor-pointer rounded-[3px] border px-6 py-2 text-sm font-medium transition-opacity hover:opacity-85"
+                                    style={{ borderColor: themeColor, color: themeColor }}
+                                >
+                                    返回查看 / 修改内容
+                                </button>
+                                {itemIdRef.current && codeRef.current && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            const link = `${location.origin}/fill?t=${itemIdRef.current}#code:${codeRef.current}`;
+                                            copytext(link);
+                                            toast({ title: "已复制专属修改链接（换设备也可打开继续修改）", color: "success" });
+                                        }}
+                                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-[3px] border border-[#D4D0CA] bg-white px-5 py-2 text-sm text-[#555555] transition-colors hover:border-[#C69C57] hover:text-[#333333]"
+                                    >
+                                        <Copy className="size-3.5" />
+                                        复制专属修改链接
+                                    </button>
+                                )}
+                            </div>
                         </div>
                     ) : (
                         <form onSubmit={handleFormSubmit} noValidate className="px-6 pt-6 pb-12 sm:px-14">

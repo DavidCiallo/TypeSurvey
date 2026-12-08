@@ -392,9 +392,13 @@ func recordHistory(c *Ctx) (any, error) {
 		return nil, throwErr("表单不存在")
 	}
 
-	// 2. stored_item_id 可用且属于同一个 form → 恢复该 item 的草稿
+	// 2. stored_item_id 可用且属于同一个 form（或尚未写入任何字段的已签发 item_id）→ 复用同一份草稿
 	if jsTruthy(c.Value("item_id")) && code == codeGenerate(storedItemID) {
 		draft := getRecords(storedItemID)
+		if len(draft) == 0 {
+			return Row{"form_name": urlFormName, "form_theme": getFormTheme(urlFormName), "item_id": storedItemID, "code": code,
+				"fields": getFieldList(urlFormName), "records": []Row{}}, nil
+		}
 		// The note row is not a field, so the form has to be read off a field row.
 		var formFieldID string
 		for _, r := range draft {
@@ -436,7 +440,34 @@ func recordSubmit(c *Ctx) (any, error) {
 	submitRecord(Row{
 		"item_id": c.Str("item_id"), "field_id": c.Str("field_id"), "field_value": value,
 	})
+	fieldID := c.Str("field_id")
+	formName := getFormNameByField(fieldID)
+	dispatchWebhooks("record.updated", formName, c.Str("item_id"), map[string]any{
+		"changed_field_id": fieldID,
+	})
 	return Row{}, nil
+}
+
+// recordComplete is called when the respondent passes all required checks and
+// clicks Submit, firing any matching "record.submitted" webhook callbacks.
+func recordComplete(c *Ctx) (any, error) {
+	itemID := c.Str("item_id")
+	code := c.Str("code")
+	if itemID == "" {
+		return nil, throwErr("参数错误")
+	}
+	if code == "" || code != codeGenerate(itemID) {
+		return nil, throwErr("鉴权失败")
+	}
+	if linkExpired(itemID) {
+		return nil, throwErr("链接已过期")
+	}
+	formName := getItemFormName(itemID)
+	if formName == "" {
+		return nil, throwErr("记录不存在")
+	}
+	dispatchWebhooks("record.submitted", formName, itemID, nil)
+	return Row{"submitted": true}, nil
 }
 
 // ---------- notes ----------
@@ -557,13 +588,21 @@ func recordNote(c *Ctx) (any, error) {
 	}
 
 	rows := selectRows("records", Row{"item_id": itemID, "field_id": fieldID}, selectOpts{skipDeleted: true, limit: 1})
+	var entries []Row
 	if len(rows) > 0 {
-		entries := append([]Row{entry}, parseNoteEntries(rows[0])...)
+		entries = append([]Row{entry}, parseNoteEntries(rows[0])...)
 		updateRows("records", Row{"id": asStr(rows[0]["id"])}, Row{"note": note, "notes": entries})
-		return Row{"item_id": itemID, "field_id": fieldID, "note": note, "notes": entries}, nil
+	} else {
+		entries = []Row{entry}
+		insertRow("records", Row{"item_id": itemID, "field_id": fieldID, "field_value": "", "note": note, "notes": entries})
 	}
-	entries := []Row{entry}
-	insertRow("records", Row{"item_id": itemID, "field_id": fieldID, "field_value": "", "note": note, "notes": entries})
+	extra := map[string]any{"note": entry, "note_field_id": fieldID}
+	if fieldID != recordNoteFieldID {
+		if f := selectOne("fields", Row{"id": fieldID}); f != nil {
+			extra["note_field_name"] = asStr(f["field_name"])
+		}
+	}
+	dispatchWebhooks("record.note_added", "", itemID, extra)
 	return Row{"item_id": itemID, "field_id": fieldID, "note": note, "notes": entries}, nil
 }
 
