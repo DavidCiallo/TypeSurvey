@@ -162,17 +162,27 @@ export class RecordAllRequest implements BaseRequest {
     }
 }
 
+export type NoteEntry = {
+    id: string;
+    content: string;
+    author: string;
+    author_email: string;
+    create_time: number;
+};
+
 export class RecordAllResponse implements BaseResponse<{
     records: Array<{
         item_id: string;
         code: string;
         note: string;
+        notes?: NoteEntry[];
         data: Array<{
             id: string;
             item_id: string;
             field_id: string;
             field_value: number | string | boolean;
             note: string;
+            notes?: NoteEntry[];
             create_time: number;
             update_time: number | null;
         }>;
@@ -186,12 +196,14 @@ export class RecordAllResponse implements BaseResponse<{
             item_id: string;
             code: string;
             note: string;
+            notes?: NoteEntry[];
             data: Array<{
                 id: string;
                 item_id: string;
                 field_id: string;
                 field_value: number | string | boolean;
                 note: string;
+                notes?: NoteEntry[];
                 create_time: number;
                 update_time: number | null;
             }>;
@@ -229,11 +241,48 @@ export class RecordNoteResponse implements BaseResponse<{
     item_id: string;
     field_id: string;
     note: string;
+    notes: NoteEntry[];
 }> {
     public success: boolean;
     public message?: string;
-    public data?: { item_id: string; field_id: string; note: string };
+    public data?: { item_id: string; field_id: string; note: string; notes: NoteEntry[] };
     constructor(origin: RecordNoteResponse) {
+        this.success = origin.success;
+        this.message = origin.message;
+        this.data = origin.data;
+    }
+}
+
+export class RecordNoteDeleteRequest implements BaseRequest {
+    public auth?: string;
+    public item_id: string;
+    public field_id?: string;
+    public note_id: string;
+
+    constructor(origin: Partial<RecordNoteDeleteRequest>) {
+        if (!origin.item_id) throw new Error("Item ID is required");
+        if (!origin.note_id) throw new Error("Note ID is required");
+        origin.auth && (this.auth = origin.auth);
+        this.item_id = origin.item_id;
+        this.field_id = origin.field_id;
+        this.note_id = origin.note_id;
+    }
+
+    static self(unsafe: RecordNoteDeleteRequest) {
+        return new RecordNoteDeleteRequest(unsafe);
+    }
+}
+
+export class RecordNoteDeleteResponse implements BaseResponse<{
+    item_id: string;
+    field_id: string;
+    note: string;
+    notes: NoteEntry[];
+}> {
+    public success: boolean;
+    public message?: string;
+    public data?: { item_id: string; field_id: string; note: string; notes: NoteEntry[] };
+    constructor(origin: RecordNoteDeleteResponse) {
         this.success = origin.success;
         this.message = origin.message;
         this.data = origin.data;

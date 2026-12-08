@@ -156,3 +156,93 @@ func TestRealMikeXlsxIfPresent(t *testing.T) {
 		t.Fatalf("second import expected inserted=0 skipped=62, got inserted=%d skipped=%d", ins2, skip2)
 	}
 }
+
+func TestFollowUpNotesAndSearch(t *testing.T) {
+	setupTestDB(t)
+	t.Setenv("SECRET", "test-secret-for-unit-tests")
+	initCrypto()
+
+	// Create an operator account and issue a valid token
+	insertRow("accounts", Row{
+		"name": "Alice顾问", "email": "alice@noworry.work",
+		"password": hashPassword("pass123"), "is_admin": 1,
+	})
+	tok := genTokenForIdentify("alice@noworry.work")
+
+	if _, err := seedNoworryForm(true); err != nil {
+		t.Fatalf("seedNoworryForm failed: %v", err)
+	}
+	fields := getFieldList(noworryFormName)
+	var nameFID, cityFID string
+	var londonRID string
+	for _, f := range fields {
+		if asStr(f["field_name"]) == "申请人中文姓名" {
+			nameFID = asStr(f["id"])
+		}
+		if strings.HasPrefix(asStr(f["field_name"]), "您期望的递签城市") {
+			cityFID = asStr(f["id"])
+			for _, r := range f["radios"].([]Row) {
+				if strings.HasPrefix(asStr(r["radio_name"]), "伦敦") {
+					londonRID = asStr(r["id"])
+				}
+			}
+		}
+	}
+
+	// Insert one applicant record + one legacy single-string note row
+	itemID := "item01"
+	insertRow("records", Row{"item_id": itemID, "field_id": nameFID, "field_value": "张三"})
+	insertRow("records", Row{"item_id": itemID, "field_id": cityFID, "field_value": londonRID})
+	insertRow("records", Row{"item_id": itemID, "field_id": recordNoteFieldID, "field_value": "", "note": "历史旧备注：已建档"})
+
+	// Append a new record-level follow-up note via handler
+	resAny, err := recordNote(&Ctx{
+		Auth: tok,
+		Body: map[string]any{"item_id": itemID, "note": "缺机票预订单，已联系客户补交"},
+	})
+	if err != nil {
+		t.Fatalf("recordNote failed: %v", err)
+	}
+	res := resAny.(Row)
+	notes := res["notes"].([]Row)
+	if len(notes) != 2 {
+		t.Fatalf("expected 2 record notes (new + migrated legacy), got %d", len(notes))
+	}
+	if asStr(notes[0]["author"]) != "Alice顾问" || asStr(notes[0]["author_email"]) != "alice@noworry.work" {
+		t.Fatalf("unexpected author metadata: %+v", notes[0])
+	}
+	newNoteID := asStr(notes[0]["id"])
+
+	// Append a field-level note
+	if _, err := recordNote(&Ctx{
+		Auth: tok,
+		Body: map[string]any{"item_id": itemID, "field_id": nameFID, "note": "核对护照拼音无误"},
+	}); err != nil {
+		t.Fatalf("field recordNote failed: %v", err)
+	}
+
+	// Search by record-level note Chinese, pinyin initials, author, field-level note, and radio label
+	for _, q := range []string{"缺机票", "qjp", "Alice", "核对护照", "hedui", "伦敦", "历史旧备注"} {
+		found := getAllRecord(noworryFormName, 1, 10, q)
+		if asInt64(found["total"]) != 1 {
+			t.Fatalf("search %q expected total=1, got %v", q, found["total"])
+		}
+	}
+	if miss := getAllRecord(noworryFormName, 1, 10, "完全不存在的词"); asInt64(miss["total"]) != 0 {
+		t.Fatalf("expected 0 hits for non-matching query, got %v", miss["total"])
+	}
+
+	// Delete the newly added record note -> legacy note remains
+	delResAny, err := recordNoteDel(&Ctx{
+		Auth: tok,
+		Body: map[string]any{"item_id": itemID, "note_id": newNoteID},
+	})
+	if err != nil {
+		t.Fatalf("recordNoteDel failed: %v", err)
+	}
+	delRes := delResAny.(Row)
+	remaining := delRes["notes"].([]Row)
+	if len(remaining) != 1 || asStr(delRes["note"]) != "历史旧备注：已建档" {
+		t.Fatalf("expected 1 legacy note left after delete, got %+v", delRes)
+	}
+}
