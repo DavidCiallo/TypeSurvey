@@ -93,6 +93,7 @@ const Component = () => {
     const [fieldList, setFieldList] = useState<FormFieldImpl[]>([]);
     const [records, setRecords] = useState<RecordImpl[]>([]);
     const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+    const [highlightFieldId, setHighlightFieldId] = useState<string | null>(null);
     const [submitted, setSubmitted] = useState<boolean>(false);
 
     const [pass, setPass] = useState<boolean>(true);
@@ -307,6 +308,11 @@ const Component = () => {
         [answerableFields, isFilled]
     );
 
+    const missingRequiredFields = useMemo(
+        () => answerableFields.filter((f) => isFieldMissing(f) !== null),
+        [answerableFields, isFieldMissing]
+    );
+
     const percent = answerableFields.length
         ? Math.round((filledCount / answerableFields.length) * 100)
         : 0;
@@ -336,17 +342,46 @@ const Component = () => {
         return rows;
     }, [enabledFields, formTheme]);
 
+    const lastJumpedFieldIdRef = useRef<string | null>(null);
+
+    function focusFieldElement(fieldId: string) {
+        const el = document.getElementById(`field-${fieldId}`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightFieldId(fieldId);
+        setTimeout(() => {
+            setHighlightFieldId((cur) => (cur === fieldId ? null : cur));
+        }, 1800);
+        const focusable = el.querySelector<HTMLElement>("input:not([type='hidden']), textarea, select, [role='radio']");
+        focusable?.focus({ preventScroll: true });
+    }
+
     function jumpToNextUnfilled() {
-        const anchor = window.scrollY + 8;
-        const next =
-            answerableFields.find(
-                (f) => !isFilled(f) && (document.getElementById(`field-${f.id}`)?.offsetTop ?? 0) >= anchor
-            ) || answerableFields.find((f) => !isFilled(f));
-        if (!next) {
+        if (missingRequiredFields.length === 0) {
             toast({ title: locale.AllFilledToast, color: "success" });
             return;
         }
-        document.getElementById(`field-${next.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        // Always jump to the FIRST unfilled required field unless the user is
+        // still centered right on the previously jumped unfilled field and
+        // clicks again to inspect subsequent ones.
+        let targetIdx = 0;
+        const lastId = lastJumpedFieldIdRef.current;
+        if (lastId && missingRequiredFields.length > 1) {
+            const lastIdx = missingRequiredFields.findIndex((f) => f.id === lastId);
+            if (lastIdx >= 0) {
+                const lastEl = document.getElementById(`field-${lastId}`);
+                if (lastEl) {
+                    const rect = lastEl.getBoundingClientRect();
+                    const centerOffset = Math.abs(rect.top + rect.height / 2 - window.innerHeight / 2);
+                    if (centerOffset < 140) {
+                        targetIdx = (lastIdx + 1) % missingRequiredFields.length;
+                    }
+                }
+            }
+        }
+        const target = missingRequiredFields[targetIdx];
+        lastJumpedFieldIdRef.current = target.id;
+        focusFieldElement(target.id);
     }
 
     async function handleFormSubmit(e: React.FormEvent) {
@@ -387,10 +422,8 @@ const Component = () => {
         if (firstInvalid) {
             setFieldErrors(nextErrors);
             toast({ title: locale.RequiredMissingToast, color: "danger" });
-            document.getElementById(`field-${firstInvalid.id}`)?.scrollIntoView({
-                behavior: "smooth",
-                block: "center",
-            });
+            lastJumpedFieldIdRef.current = firstInvalid.id;
+            focusFieldElement(firstInvalid.id);
             return;
         }
 
@@ -530,7 +563,11 @@ const Component = () => {
                                                     <div
                                                         key={field.id}
                                                         id={`field-${field.id}`}
-                                                        className="rounded-[2px] px-3 py-4 -mx-3 transition-colors hover:bg-[#C69C57]/[0.04] focus-within:bg-[#C69C57]/[0.04]"
+                                                        className={`rounded-[2px] px-3 py-4 -mx-3 transition-all hover:bg-[#C69C57]/[0.04] focus-within:bg-[#C69C57]/[0.04] ${
+                                                            highlightFieldId === field.id
+                                                                ? "bg-[#C0392B]/[0.05] ring-2 ring-[#C0392B]/50"
+                                                                : ""
+                                                        }`}
                                                     >
                                                         {renderControl(
                                                             records,
@@ -562,7 +599,11 @@ const Component = () => {
                                             className={
                                                 isDecorative
                                                     ? "py-2"
-                                                    : "rounded-[2px] px-4 py-4 -mx-4 transition-colors hover:bg-[#C69C57]/[0.04] focus-within:bg-[#C69C57]/[0.04]"
+                                                    : `rounded-[2px] px-4 py-4 -mx-4 transition-all hover:bg-[#C69C57]/[0.04] focus-within:bg-[#C69C57]/[0.04] ${
+                                                          highlightFieldId === field.id
+                                                              ? "bg-[#C0392B]/[0.05] ring-2 ring-[#C0392B]/50"
+                                                              : ""
+                                                      }`
                                             }
                                         >
                                             {renderControl(
@@ -598,20 +639,23 @@ const Component = () => {
                                 </button>
                                 <span className="text-xs text-[#999999]">
                                     实时自动保存草稿 · 已填 {filledCount}/{answerableFields.length} 项（{percent}%）
+                                    {missingRequiredFields.length > 0
+                                        ? ` · 必填还差 ${missingRequiredFields.length} 项`
+                                        : " · 必填项已全部填完"}
                                 </span>
                             </div>
                         </form>
                     )}
                 </div>
 
-                {/* Floating jump-to-unfilled pill when user has started filling */}
-                {!submitted && filledCount > 0 && filledCount < answerableFields.length && (
+                {/* Floating jump-to-first-unfilled-required pill */}
+                {!submitted && missingRequiredFields.length > 0 && (
                     <button
                         type="button"
                         onClick={jumpToNextUnfilled}
                         className="fixed right-5 bottom-5 z-40 cursor-pointer rounded-full border border-[#DFD8CE] bg-white/95 px-4 py-2 text-xs font-medium text-[#5A5248] shadow-md backdrop-blur transition-colors hover:border-[#C69C57] hover:text-[#9A7230]"
                     >
-                        {locale.JumpNextButton}（{filledCount}/{answerableFields.length}）
+                        {locale.JumpNextButton}（必填还差 {missingRequiredFields.length} 项）
                     </button>
                 )}
             </div>
@@ -683,9 +727,9 @@ const Component = () => {
                 </div>
             </form>
 
-            {filledCount >= 10 && (
+            {missingRequiredFields.length > 0 && (
                 <Button className="fixed right-6 bottom-6 z-40 shadow-lg" onClick={jumpToNextUnfilled}>
-                    {locale.JumpNextButton}
+                    {locale.JumpNextButton}（{missingRequiredFields.length}）
                 </Button>
             )}
         </div>
