@@ -81,6 +81,8 @@ const Component = () => {
         const { success } = await RadioRouter.create({
             field_id: focusFormField.id,
             radio_name: radio.radio_name!,
+            has_input: radio.has_input,
+            input_required: radio.input_required,
         });
         if (success) {
             setRadioEditorOpen(false);

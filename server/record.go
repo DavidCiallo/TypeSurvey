@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -269,6 +270,29 @@ func getAllRecord(formName string, page, pageSize int, search string) Row {
 
 // ---------- handlers ----------
 
+// getFormTheme reads optional per-form visual theme JSON stored under
+// settings key "form_theme:<formName>".
+func getFormTheme(formName string) any {
+	if formName == "" {
+		return nil
+	}
+	row := selectOne("settings", Row{"key": "form_theme:" + formName})
+	if row == nil {
+		return nil
+	}
+	v := row["value"]
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(s), &m); err == nil {
+			return m
+		}
+	}
+	return nil
+}
+
 func recordHistory(c *Ctx) (any, error) {
 	id := c.Str("id")
 	code := c.Str("code")
@@ -296,7 +320,7 @@ func recordHistory(c *Ctx) (any, error) {
 			return nil, throwErr("链接已过期")
 		}
 		stampLinkExpiry(asStr(itemID))
-		return Row{"form_name": formName, "item_id": itemID, "code": code,
+		return Row{"form_name": formName, "form_theme": getFormTheme(formName), "item_id": itemID, "code": code,
 			"fields": getFieldList(formName), "records": dropNoteRows(records)}, nil
 	}
 
@@ -323,7 +347,7 @@ func recordHistory(c *Ctx) (any, error) {
 				return nil, throwErr("链接已过期")
 			}
 			stampLinkExpiry(storedItemID)
-			return Row{"form_name": urlFormName, "item_id": storedItemID, "code": code,
+			return Row{"form_name": urlFormName, "form_theme": getFormTheme(urlFormName), "item_id": storedItemID, "code": code,
 				"fields": getFieldList(urlFormName), "records": dropNoteRows(draft)}, nil
 		}
 	}
@@ -331,7 +355,7 @@ func recordHistory(c *Ctx) (any, error) {
 	// 3. 否则：新记录。首次打开即盖上有效期，之后重开不会顺延。
 	itemID := nanoID(6)
 	stampLinkExpiry(itemID)
-	return Row{"form_name": urlFormName, "item_id": itemID, "code": codeGenerate(itemID),
+	return Row{"form_name": urlFormName, "form_theme": getFormTheme(urlFormName), "item_id": itemID, "code": codeGenerate(itemID),
 		"fields": getFieldList(urlFormName), "records": []Row{}}, nil
 }
 

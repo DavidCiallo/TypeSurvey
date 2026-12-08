@@ -1,5 +1,6 @@
 import { BaseRequest, BaseResponse } from "../../lib/default/decorator";
 import { FieldType } from "../../impl/field";
+import { FormTheme } from "../form/form.entity";
 
 export class RecordHistoryRequest implements BaseRequest {
     public auth?: string;
@@ -24,6 +25,7 @@ export class RecordHistoryResponse implements BaseResponse<{
     item_id: string;
     code: string;
     form_name: string;
+    form_theme?: FormTheme | null;
     fields: Array<{
         id: string;
         form_name: string;
@@ -34,7 +36,21 @@ export class RecordHistoryResponse implements BaseResponse<{
         comment: string;
         placeholder: string;
         position: number;
-        radios?: Array<{ id: string; field_id: string; radio_name: string; useful: boolean }>;
+        width?: string;
+        row_group?: string;
+        icon?: string;
+        default_value?: string;
+        separator_style?: string;
+        radios?: Array<{
+            id: string;
+            field_id: string;
+            radio_name: string;
+            useful: boolean;
+            default_checked?: boolean;
+            has_input?: boolean;
+            input_required?: boolean;
+            input_placeholder?: string;
+        }>;
     }>;
     records: Array<{
         id: string;
@@ -51,6 +67,7 @@ export class RecordHistoryResponse implements BaseResponse<{
         item_id: string;
         code: string;
         form_name: string;
+        form_theme?: FormTheme | null;
         fields: Array<{
             id: string;
             form_name: string;
@@ -61,7 +78,21 @@ export class RecordHistoryResponse implements BaseResponse<{
             comment: string;
             placeholder: string;
             position: number;
-            radios?: Array<{ id: string; field_id: string; radio_name: string; useful: boolean }>;
+            width?: string;
+            row_group?: string;
+            icon?: string;
+            default_value?: string;
+            separator_style?: string;
+            radios?: Array<{
+                id: string;
+                field_id: string;
+                radio_name: string;
+                useful: boolean;
+                default_checked?: boolean;
+                has_input?: boolean;
+                input_required?: boolean;
+                input_placeholder?: string;
+            }>;
         }>;
         records: Array<{
             id: string;

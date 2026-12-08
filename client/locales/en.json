@@ -52,12 +52,17 @@
         "text": "Text",
         "email": "Email",
         "password": "Password",
+        "number": "Number",
+        "date": "Date",
+        "radio": "Radio Group",
         "checkbox": "Checkbox",
         "checkboxgroup": "Checkbox Group",
-        "select": "Single Option",
+        "select": "Single Select",
         "mulselect": "Multiple Option",
         "textarea": "Multiline Text",
-        "file": "File Upload"
+        "file": "File Upload",
+        "notice": "Notice Text",
+        "divider": "Divider"
     },
     "FormPage": {
         "Title": "Form List",

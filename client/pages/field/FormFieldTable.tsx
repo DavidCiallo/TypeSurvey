@@ -89,7 +89,7 @@ const Component = ({
         );
     }
 
-    const OptionTypes = ["checkbox", "checkboxgroup", "select", "mulselect"];
+    const OptionTypes = ["radio", "checkbox", "checkboxgroup", "select", "mulselect"];
     function RadioSelect({ field }: { field: FormFieldImpl }) {
         const radios = field?.radios || [];
         const selectedCount = radios.filter((r) => r.useful).length;
