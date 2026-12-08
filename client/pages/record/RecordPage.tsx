@@ -268,13 +268,23 @@ const Component = () => {
                                         </TableCell>
                                     </TableRow>
                                 ) : (
-                                    fieldList.map(({ id: field_id, field_name, radios }) => {
+                                    fieldList
+                                        .filter((f) => f.field_type !== "notice" && f.field_type !== "divider")
+                                        .map(({ id: field_id, field_name, radios }) => {
                                         const record = recordList
                                             ?.find((i) => i.item_id === itemChoose)
                                             ?.data.find((r) => r.field_id == field_id);
-                                        const value =
-                                            radios?.find((r) => r.id === record?.field_value)?.radio_name ||
-                                            record?.field_value;
+                                        const rawVal = record?.field_value;
+                                        let value = rawVal;
+                                        if (typeof rawVal === "string" && rawVal.includes("::")) {
+                                            const sepIdx = rawVal.indexOf("::");
+                                            const rid = rawVal.slice(0, sepIdx);
+                                            const extra = rawVal.slice(sepIdx + 2);
+                                            const rname = radios?.find((r) => r.id === rid)?.radio_name || rid;
+                                            value = extra ? `${rname}：${extra}` : rname;
+                                        } else {
+                                            value = radios?.find((r) => r.id === rawVal)?.radio_name || rawVal;
+                                        }
                                         return (
                                             <TableRow key={field_id}>
                                                 <TableCell className="text-center">

@@ -370,7 +370,11 @@ func insertRow(table string, entity Row) Row {
 		row[k] = v
 	}
 	if asStr(row["id"]) == "" {
-		row["id"] = nanoID(6)
+		if table == "records" {
+			row["id"] = nanoID(12)
+		} else {
+			row["id"] = nanoID(6)
+		}
 	}
 	now := json.Number(fmt.Sprintf("%d", nowMillis()))
 	if asInt64(row["create_time"]) == 0 {
@@ -400,7 +404,11 @@ func batchInsertRows(table string, entities []Row) int {
 			row[k] = v
 		}
 		if asStr(row["id"]) == "" {
-			row["id"] = nanoID(6)
+			if table == "records" {
+				row["id"] = nanoID(12)
+			} else {
+				row["id"] = nanoID(6)
+			}
 		}
 		if asInt64(row["create_time"]) == 0 {
 			row["create_time"] = now

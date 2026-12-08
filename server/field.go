@@ -87,6 +87,13 @@ func fieldUpdate(c *Ctx) (any, error) {
 			return nil, throwErr("更新失败")
 		}
 	}
+	for _, key := range []string{"width", "row_group", "icon", "default_value", "separator_style"} {
+		if _, ok := c.IsString(key); ok {
+			if !updateSingleField(fieldID, key, c.Str(key)) {
+				return nil, throwErr("更新失败")
+			}
+		}
+	}
 	return Row{}, nil
 }
 

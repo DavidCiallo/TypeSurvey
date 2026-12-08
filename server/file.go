@@ -229,7 +229,7 @@ func fileConfirm(c *Ctx) (any, error) {
 			continue
 		}
 		typ := asStr(fc["type"])
-		if typ != "select" && typ != "mulselect" && typ != "checkbox" && typ != "checkboxgroup" {
+		if typ != "select" && typ != "mulselect" && typ != "checkbox" && typ != "checkboxgroup" && typ != "radio" {
 			continue
 		}
 		subs, _ := header[i]["sub"].([]any)
@@ -269,49 +269,128 @@ func fileConfirm(c *Ctx) (any, error) {
 	return Row{"inserted": inserted, "skipped": 0, "before": 0, "total": inserted}, nil
 }
 
+const dedupTimeFieldID = "__time__"
+
+type inlineRadioOpt struct {
+	id   string
+	name string
+}
+
+type fieldRadioLookup struct {
+	exact     map[string]string           // fieldID + "\x00" + radioName -> radioID
+	inline    map[string][]inlineRadioOpt // fieldID -> inline-input options (longest name first)
+	labelByID map[string]string           // fieldID + "\x00" + radioID -> radioName
+}
+
+func buildFieldRadioLookup(fields []Row) fieldRadioLookup {
+	lk := fieldRadioLookup{
+		exact:     map[string]string{},
+		inline:    map[string][]inlineRadioOpt{},
+		labelByID: map[string]string{},
+	}
+	for _, field := range fields {
+		fid := asStr(field["id"])
+		radios, _ := field["radios"].([]Row)
+		for _, radio := range radios {
+			rid := asStr(radio["id"])
+			rname := strings.TrimSpace(asStr(radio["radio_name"]))
+			if rid == "" || rname == "" {
+				continue
+			}
+			lk.exact[fid+"\x00"+rname] = rid
+			lk.labelByID[fid+"\x00"+rid] = rname
+			if jsTruthy(radio["has_input"]) {
+				lk.inline[fid] = append(lk.inline[fid], inlineRadioOpt{id: rid, name: rname})
+			}
+		}
+		if opts := lk.inline[fid]; len(opts) > 1 {
+			sort.SliceStable(opts, func(i, j int) bool {
+				return len(opts[i].name) > len(opts[j].name)
+			})
+		}
+	}
+	return lk
+}
+
+// resolveImportCellValue maps a sheet cell to its stored representation:
+//   - exact radio label → radio_id
+//   - inline-input radio ("<label>: <text>" or "<label>：<text>") → "<radio_id>::<text>"
+//   - everything else → original cell text
+func resolveImportCellValue(fieldID, raw string, lk fieldRadioLookup) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if rid, ok := lk.exact[fieldID+"\x00"+trimmed]; ok {
+		return rid
+	}
+	for _, opt := range lk.inline[fieldID] {
+		if strings.HasPrefix(trimmed, opt.name) {
+			rest := strings.TrimSpace(trimmed[len(opt.name):])
+			if strings.HasPrefix(rest, ":") {
+				return opt.id + "::" + strings.TrimSpace(rest[1:])
+			}
+			if strings.HasPrefix(rest, "：") {
+				return opt.id + "::" + strings.TrimSpace(strings.TrimPrefix(rest, "："))
+			}
+		}
+	}
+	return raw
+}
+
 // insertMatchedRecords writes one item per sheet row, storing each cell against
 // the field its column maps to (fieldValues[i] == "" drops the column). It
 // returns how many rows it inserted and how many it skipped.
 //
-// When keyIndexes is non-empty, a row whose key matches an existing record is
-// skipped: the existing record keeps its data, and only rows with no match are
-// inserted.
+// Blank and footer/watermark rows (where every mapped column is empty) are
+// ignored completely. When keyIndexes is non-empty, a row whose key matches an
+// existing record (or an earlier row in the same sheet) is skipped.
 func insertMatchedRecords(formName string, header []Row, data [][]any, fieldValues []string, timeFieldIndex int64, hasTimeField bool, keyIndexes []int) (inserted int, skipped int) {
-	// Radio-backed fields store the option id, not the label from the sheet.
-	radioMap := map[string]string{}
-	for _, field := range getFieldList(formName) {
-		radios, _ := field["radios"].([]Row)
-		for _, radio := range radios {
-			radioMap[asStr(field["id"])+asStr(radio["radio_name"])] = asStr(radio["id"])
+	fields := getFieldList(formName)
+	lk := buildFieldRadioLookup(fields)
+
+	// Keep only valid dedup key columns: either a mapped business field or the
+	// chosen timestamp column (represented by dedupTimeFieldID).
+	activeKeyCols := []int{}
+	keyFieldIDs := []string{}
+	for _, idx := range keyIndexes {
+		if idx < 0 || idx >= len(header) {
+			continue
+		}
+		if idx < len(fieldValues) && fieldValues[idx] != "" {
+			activeKeyCols = append(activeKeyCols, idx)
+			keyFieldIDs = append(keyFieldIDs, fieldValues[idx])
+		} else if hasTimeField && idx == int(timeFieldIndex) {
+			activeKeyCols = append(activeKeyCols, idx)
+			keyFieldIDs = append(keyFieldIDs, dedupTimeFieldID)
 		}
 	}
 
-	keyFieldIDs := make([]string, len(keyIndexes))
-	for i, idx := range keyIndexes {
-		keyFieldIDs[i] = fieldValues[idx]
-	}
-	var known []dedupKey
-	byKey := map[string][]dedupKey{}
-	if len(keyIndexes) > 0 {
-		known = existingKeys(formName, keyFieldIDs)
-		for _, k := range known {
-			byKey[strings.Join(k.values, "\x00")] = append(byKey[strings.Join(k.values, "\x00")], k)
+	byKey := map[string]bool{}
+	if len(activeKeyCols) > 0 {
+		for _, k := range existingKeys(formName, fields, keyFieldIDs, lk.labelByID) {
+			byKey[strings.Join(k.values, "\x00")] = true
 		}
 	}
 
 	const batchSize = 500
 	batch := []Row{}
 	for _, row := range data {
-		if len(keyIndexes) > 0 {
-			if vals, ok := rowKeyValues(row, keyIndexes, radioMap, keyFieldIDs); ok {
-				if len(byKey[strings.Join(vals, "\x00")]) > 0 {
-					skipped++ // already exists, keep the stored data
-					continue
-				}
+		// Skip completely empty rows and export footer watermarks (e.g. MikeCRM
+		// copyright lines that only populate unmapped columns like col 0).
+		hasData := false
+		for index := 0; index < len(row) && index < len(fieldValues); index++ {
+			if fieldValues[index] == "" {
+				continue
+			}
+			if cell := row[index]; jsTruthy(cell) && strings.TrimSpace(asStr(cell)) != "" {
+				hasData = true
+				break
 			}
 		}
-		itemID := nanoID(6)
-		inserted++
+		if !hasData {
+			continue
+		}
 
 		var rowTime int64
 		hasRowTime := false
@@ -323,6 +402,23 @@ func insertMatchedRecords(formName string, header []Row, data [][]any, fieldValu
 			}
 		}
 
+		var dedupSig string
+		if len(activeKeyCols) > 0 {
+			if vals, ok := rowKeyValues(row, activeKeyCols, keyFieldIDs, lk, rowTime, hasRowTime); ok {
+				dedupSig = strings.Join(vals, "\x00")
+				if byKey[dedupSig] {
+					skipped++ // already exists, keep the stored data
+					continue
+				}
+			}
+		}
+
+		itemID := nanoID(6)
+		inserted++
+		if dedupSig != "" {
+			byKey[dedupSig] = true // also deduplicate repeated rows inside the same sheet
+		}
+
 		for index := 0; index < len(row) && index < len(fieldValues); index++ {
 			cell := row[index]
 			if !jsTruthy(cell) {
@@ -332,11 +428,14 @@ func insertMatchedRecords(formName string, header []Row, data [][]any, fieldValu
 			if fieldID == "" {
 				continue
 			}
-			var fieldValue any = asStr(cell)
-			if rid, ok := radioMap[fieldID+asStr(cell)]; ok {
-				fieldValue = rid
+			rawStr := asStr(cell)
+			if strings.TrimSpace(rawStr) == "" {
+				continue
 			}
-			record := Row{"item_id": itemID, "field_id": fieldID, "field_value": fieldValue}
+			fieldValue := resolveImportCellValue(fieldID, rawStr, lk)
+			// 12-char record row id eliminates birthday-paradox collisions on
+			// multi-hundred-thousand-row imports while keeping 6-char item_id links.
+			record := Row{"id": nanoID(12), "item_id": itemID, "field_id": fieldID, "field_value": fieldValue}
 			if hasRowTime {
 				record["create_time"] = rowTime
 				record["update_time"] = rowTime
@@ -354,42 +453,38 @@ func insertMatchedRecords(formName string, header []Row, data [][]any, fieldValu
 	return inserted, skipped
 }
 
-// insertImportRecords writes a batch the way the import needs it: an existing
-// (item_id, field_id) pair is updated in place with its timestamps preserved,
-// everything else is inserted. submitRecord cannot be reused because
-// updateRows stamps update_time with the wall clock, which would rewrite when a
-// record was collected rather than when it was re-imported.
+// insertImportRecords writes a batch inside a single SQLite transaction so
+// multi-thousand-row imports complete in ~1s rather than one fsync per cell.
 func insertImportRecords(records []Row) {
-	for _, record := range records {
-		insertRow("records", record)
-	}
+	batchInsertRows("records", records)
 }
 
 // ---------- duplicate detection ----------
 
-// dedupKey holds one existing record's key values, resolved to the same form
-// the import writes to. Values are compared after normalization so a sheet
-// " 张三 " matches a stored "张三", and a select label matches its stored id.
+// dedupKey holds one existing record's key values, resolved to a canonical form
+// shared by both stored DB rows and incoming sheet cells.
 type dedupKey struct {
 	itemID string
 	values []string
 }
 
-// keyValueOf renders one stored value for comparison against the sheet: radio
-// ids are resolved back to their label so the sheet's plain text matches.
-//
-// Dates are the reason normalization exists at all. A date field stores what
-// the sheet said, but a date entered through the UI can be normalized to a
-// different shape, so both sides reduce a date-like value to a millisecond
-// timestamp. Plain numbers must not go through that: a stored "80" would
-// become epoch-80ms and never match the sheet's "80".
+// keyValueOf renders one stored or resolved value into the canonical dedup
+// form: radio ids (and "radio_id::extra") expand to their option label, and
+// date-like strings normalize to Unix milliseconds.
 func keyValueOf(fieldID string, stored any, labelByID map[string]string) string {
 	s := strings.TrimSpace(asStr(stored))
 	if s == "" {
 		return ""
 	}
-	if name, ok := labelByID[fieldID+s]; ok {
-		return strings.TrimSpace(name)
+	if sep := strings.Index(s, "::"); sep != -1 {
+		rid := s[:sep]
+		extra := strings.TrimSpace(s[sep+2:])
+		if name, ok := labelByID[fieldID+"\x00"+rid]; ok {
+			return name + "::" + extra
+		}
+	}
+	if name, ok := labelByID[fieldID+"\x00"+s]; ok {
+		return name
 	}
 	if ms, ok := parseJSDate(s); ok && dateLike(s) {
 		return strconv.FormatInt(ms, 10)
@@ -402,33 +497,25 @@ func dateLike(s string) bool {
 	return strings.ContainsAny(s, "-/:")
 }
 
-// rowKeyValue renders one sheet cell the same way keyValueOf renders a stored
-// value, so both sides of the comparison use one normal form.
-func rowKeyValue(cell string, radioMap map[string]string, fieldID string) string {
-	s := strings.TrimSpace(cell)
-	if s == "" {
-		return ""
-	}
-	if rid, ok := radioMap[fieldID+s]; ok {
-		return rid
-	}
-	if ms, ok := parseJSDate(s); ok && dateLike(s) {
-		return strconv.FormatInt(ms, 10)
-	}
-	return s
-}
-
-// rowKeyValues renders the sheet's key columns for the same comparison. A
-// select label is translated to its id through radioMap, mirroring what the
-// write path would store. Each cell goes through rowKeyValue so a date in the
-// sheet and a date in the database normalize identically.
-func rowKeyValues(row []any, keyIndexes []int, radioMap map[string]string, keyFieldIDs []string) ([]string, bool) {
-	vals := make([]string, len(keyIndexes))
-	for n, idx := range keyIndexes {
+// rowKeyValues renders the sheet's key columns through the exact same
+// resolveImportCellValue + keyValueOf pipeline as stored records so both sides
+// always compare in one canonical form.
+func rowKeyValues(row []any, keyCols []int, keyFieldIDs []string, lk fieldRadioLookup, rowTime int64, hasRowTime bool) ([]string, bool) {
+	vals := make([]string, len(keyCols))
+	for n, idx := range keyCols {
 		if idx >= len(row) {
 			return nil, false
 		}
-		cell := rowKeyValue(asStr(row[idx]), radioMap, keyFieldIDs[n])
+		fid := keyFieldIDs[n]
+		if fid == dedupTimeFieldID {
+			if !hasRowTime {
+				return nil, false
+			}
+			vals[n] = strconv.FormatInt(rowTime, 10)
+			continue
+		}
+		resolved := resolveImportCellValue(fid, asStr(row[idx]), lk)
+		cell := keyValueOf(fid, resolved, lk.labelByID)
 		if cell == "" {
 			return nil, false // an empty key can never identify a record
 		}
@@ -455,28 +542,30 @@ func countRecords(formName string) int {
 
 // existingKeys indexes the target form's records by their key values. The form
 // stores one row per field, so records are grouped by item_id first.
-func existingKeys(formName string, keyFieldIDs []string) []dedupKey {
+func existingKeys(formName string, fields []Row, keyFieldIDs []string, labelByID map[string]string) []dedupKey {
 	if len(keyFieldIDs) == 0 {
 		return nil
 	}
-	labelByID := map[string]string{}
-	fieldSet := map[string]bool{}
-	selectEach("fields", Row{"form_name": formName}, func(field Row) {
+	formFieldSet := map[string]bool{}
+	keyFieldSet := map[string]bool{}
+	needTime := contains(keyFieldIDs, dedupTimeFieldID)
+	for _, field := range fields {
 		id := asStr(field["id"])
+		formFieldSet[id] = true
 		if contains(keyFieldIDs, id) {
-			fieldSet[id] = true
+			keyFieldSet[id] = true
 		}
-		radios, _ := field["radios"].([]Row)
-		for _, r := range radios {
-			labelByID[id+asStr(r["id"])] = asStr(r["radio_name"])
-		}
-	})
+	}
 
 	grouped := map[string]map[string]any{}
+	itemTime := map[string]int64{}
 	order := []string{}
 	selectEach("records", Row{}, func(record Row) {
 		fid := asStr(record["field_id"])
-		if !fieldSet[fid] {
+		if !formFieldSet[fid] {
+			return
+		}
+		if !needTime && !keyFieldSet[fid] {
 			return
 		}
 		itemID := asStr(record["item_id"])
@@ -484,7 +573,14 @@ func existingKeys(formName string, keyFieldIDs []string) []dedupKey {
 			grouped[itemID] = map[string]any{}
 			order = append(order, itemID)
 		}
-		grouped[itemID][fid] = record["field_value"]
+		if keyFieldSet[fid] {
+			grouped[itemID][fid] = record["field_value"]
+		}
+		if needTime && itemTime[itemID] == 0 {
+			if ct := asInt64(record["create_time"]); ct > 0 {
+				itemTime[itemID] = ct
+			}
+		}
 	})
 
 	keys := make([]dedupKey, 0, len(order))
@@ -493,12 +589,26 @@ func existingKeys(formName string, keyFieldIDs []string) []dedupKey {
 		rendered := make([]string, len(keyFieldIDs))
 		complete := true
 		for i, fid := range keyFieldIDs {
+			if fid == dedupTimeFieldID {
+				t := itemTime[itemID]
+				if t <= 0 {
+					complete = false
+					break
+				}
+				rendered[i] = strconv.FormatInt(t, 10)
+				continue
+			}
 			v, ok := vals[fid]
 			if !ok {
 				complete = false
 				break
 			}
-			rendered[i] = keyValueOf(fid, v, labelByID)
+			val := keyValueOf(fid, v, labelByID)
+			if val == "" {
+				complete = false
+				break
+			}
+			rendered[i] = val
 		}
 		// A record missing any key column cannot be matched; leaving it out is
 		// safer than treating it as a wildcard that matches every row.

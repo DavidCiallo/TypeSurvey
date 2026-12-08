@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 COPY rsbuild.config.ts tsconfig.json postcss.config.mjs components.json ./
+COPY public/ ./public/
 COPY client/ ./client/
 COPY shared/ ./shared/
 RUN bun run build

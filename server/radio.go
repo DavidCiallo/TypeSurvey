@@ -32,6 +32,15 @@ func radioCreate(c *Ctx) (any, error) {
 	if !ok || id == "" {
 		return nil, throwErr("创建选项失败，可能存在同名项")
 	}
+	if b, ok := c.IsBool("has_input"); ok && b {
+		updateRadio(id, "has_input", true)
+	}
+	if b, ok := c.IsBool("input_required"); ok && b {
+		updateRadio(id, "input_required", true)
+	}
+	if _, ok := c.IsString("input_placeholder"); ok && c.Str("input_placeholder") != "" {
+		updateRadio(id, "input_placeholder", c.Str("input_placeholder"))
+	}
 	return Row{}, nil
 }
 
@@ -50,6 +59,18 @@ func radioUpdate(c *Ctx) (any, error) {
 	}
 	if b, ok := c.IsBool("useful"); ok {
 		if !updateRadio(radioID, "useful", b) {
+			return nil, throwErr("更新失败")
+		}
+	}
+	for _, key := range []string{"default_checked", "has_input", "input_required"} {
+		if b, ok := c.IsBool(key); ok {
+			if !updateRadio(radioID, key, b) {
+				return nil, throwErr("更新失败")
+			}
+		}
+	}
+	if _, ok := c.IsString("input_placeholder"); ok {
+		if !updateRadio(radioID, "input_placeholder", c.Str("input_placeholder")) {
 			return nil, throwErr("更新失败")
 		}
 	}

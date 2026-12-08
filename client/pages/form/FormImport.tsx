@@ -98,8 +98,12 @@ const FormImport = ({ isOpen, header, formList, matchForm, matchNum, onOpenChang
             setChecks(header.map(() => true));
             setFields(header.map((i) => i.field));
             setTypes(header.map((i) => i.type));
-            setTimeFieldIndex("none");
+            const autoTimeIdx = header.findIndex((h) =>
+                /^(提交时间|填表时间|创建时间|submit[_\s]?time|created[_\s]?at)$/i.test(String(h.field || "").trim())
+            );
+            setTimeFieldIndex(autoTimeIdx >= 0 ? String(autoTimeIdx) : "none");
             setTargetForm(matchForm || newFormValue);
+            setKeyFields([]);
         }
     }, [header, matchForm]);
 
@@ -134,11 +138,21 @@ const FormImport = ({ isOpen, header, formList, matchForm, matchNum, onOpenChang
     });
     const matchedNum = matchStates.filter((s) => s === "matched").length;
 
-    // Only matched columns can be a dedup key: an unmatched column has no field
-    // on the target form, so there is nothing to compare against.
+    // Matched columns plus the chosen timestamp column can be part of the dedup
+    // key (combining e.g. passport + submission time avoids skipping a repeat
+    // applicant's newer submission while skipping exact re-imports).
+    const timeIdxNum = timeFieldIndex === "none" ? -1 : Number(timeFieldIndex);
     const keyCandidates = header
         .map((_, index) => index)
-        .filter((index) => matchStates[index] === "matched");
+        .filter((index) => matchStates[index] === "matched" || index === timeIdxNum);
+
+    function handleTimeFieldChange(next: string) {
+        const prevIdx = timeFieldIndex === "none" ? -1 : Number(timeFieldIndex);
+        setTimeFieldIndex(next);
+        if (prevIdx >= 0 && matchStates[prevIdx] !== "matched") {
+            setKeyFields((prev) => prev.filter((i) => i !== prevIdx));
+        }
+    }
 
     function resetDedup() {
         setKeyFields([]);
@@ -271,7 +285,7 @@ const FormImport = ({ isOpen, header, formList, matchForm, matchNum, onOpenChang
                 </div>
                 <div className="flex items-center gap-3 pt-2">
                     <span className="text-muted-foreground text-sm whitespace-nowrap">时间字段</span>
-                    <Select value={timeFieldIndex} onValueChange={setTimeFieldIndex}>
+                    <Select value={timeFieldIndex} onValueChange={handleTimeFieldChange}>
                         <SelectTrigger className="w-48">
                             <SelectValue placeholder="不使用" />
                         </SelectTrigger>

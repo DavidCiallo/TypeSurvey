@@ -1,0 +1,158 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func setupTestDB(t *testing.T) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	prevDataDir := dataDir
+	prevDB := db
+	dataDir = tmpDir
+	if err := openDB(); err != nil {
+		t.Fatalf("openDB failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if db != nil {
+			db.Close()
+		}
+		db = prevDB
+		dataDir = prevDataDir
+	})
+}
+
+func TestImportInlineRadioWatermarkAndDedup(t *testing.T) {
+	setupTestDB(t)
+
+	if _, err := seedNoworryForm(true); err != nil {
+		t.Fatalf("seedNoworryForm failed: %v", err)
+	}
+
+	fields := getFieldList(noworryFormName)
+	var passportFieldID, cityFieldID, travelFieldID string
+	for _, f := range fields {
+		switch asStr(f["field_name"]) {
+		case "护照号码":
+			passportFieldID = asStr(f["id"])
+		case "关于您的出行日期，请选择类型，并在后面填写出行日期":
+			travelFieldID = asStr(f["id"])
+		default:
+			if strings.HasPrefix(asStr(f["field_name"]), "您期望的递签城市") {
+				cityFieldID = asStr(f["id"])
+			}
+		}
+	}
+	if passportFieldID == "" || cityFieldID == "" || travelFieldID == "" {
+		t.Fatalf("missing expected seeded fields")
+	}
+
+	header := []Row{
+		{"field": "序号"},
+		{"field": "提交时间"},
+		{"field": "护照号码"},
+		{"field": "您期望的递签城市"},
+		{"field": "关于您的出行日期，请选择类型，并在后面填写出行日期"},
+	}
+	fieldValues := []string{"", "", passportFieldID, cityFieldID, travelFieldID}
+
+	batch1 := [][]any{
+		{"6201", "2026-11-09 22:52:02", "E12345678", "伦敦（请注意有领区限制的签证，法签没有领区限制）", "有预计出行日期，但没有购买机票，酒店等: 2027.1.3"},
+		{"6202", "2026-11-10 05:50:56", "E87654321", "爱丁堡（请注意有领区限制的签证，法签没有领区限制）", "无固定出行日期（可以填写一个模糊的出行日期）：2027年3月"},
+		// Intra-batch duplicate of row 1
+		{"6201", "2026-11-09 22:52:02", "E12345678", "伦敦（请注意有领区限制的签证，法签没有领区限制）", "有预计出行日期，但没有购买机票，酒店等: 2027.1.3"},
+		// Blank row + MikeCRM footer watermarks (must be ignored completely)
+		{nil, nil, nil, nil, nil},
+		{"由麦客CRM提供技术支持 ©2012-2026", nil, nil, nil, nil},
+		{"http://www.mikecrm.com", nil, nil, nil, nil},
+	}
+
+	// Dedup by passport (col 2) + submission time (col 1)
+	ins1, skip1 := insertMatchedRecords(noworryFormName, header, batch1, fieldValues, 1, true, []int{2, 1})
+	if ins1 != 2 || skip1 != 1 {
+		t.Fatalf("batch1 expected inserted=2 skipped=1, got inserted=%d skipped=%d", ins1, skip1)
+	}
+	if got := countRecords(noworryFormName); got != 2 {
+		t.Fatalf("expected 2 total records, got %d", got)
+	}
+
+	// Verify Q33 stored as "<radio_id>::<inline text>" and row ids are 12 chars
+	allRecs := selectRows("records", Row{}, selectOpts{skipDeleted: true})
+	var foundTravel1, foundTravel2 bool
+	for _, r := range allRecs {
+		if len(asStr(r["id"])) != 12 {
+			t.Fatalf("expected 12-char record row id, got %q", asStr(r["id"]))
+		}
+		if asStr(r["field_id"]) == travelFieldID {
+			v := asStr(r["field_value"])
+			if strings.HasSuffix(v, "::2027.1.3") && len(strings.Split(v, "::")[0]) == 6 {
+				foundTravel1 = true
+			}
+			if strings.HasSuffix(v, "::2027年3月") && len(strings.Split(v, "::")[0]) == 6 {
+				foundTravel2 = true
+			}
+		}
+	}
+	if !foundTravel1 || !foundTravel2 {
+		t.Fatalf("expected inline radio values encoded as radio_id::text (found1=%v found2=%v)", foundTravel1, foundTravel2)
+	}
+
+	// Batch 2: re-import row 1 (must skip) + same passport with a NEWER submit time (must insert!)
+	batch2 := [][]any{
+		{"6201", "2026-11-09 22:52:02", "E12345678", "伦敦（请注意有领区限制的签证，法签没有领区限制）", "有预计出行日期，但没有购买机票，酒店等: 2027.1.3"},
+		{"6300", "2026-12-01 09:00:00", "E12345678", "曼彻斯特（请注意有领区限制的签证，法签没有领区限制）", "有准确出行日期，且已经购买好不可退款的机票，酒店: 2027.04.10"},
+	}
+	ins2, skip2 := insertMatchedRecords(noworryFormName, header, batch2, fieldValues, 1, true, []int{2, 1})
+	if ins2 != 1 || skip2 != 1 {
+		t.Fatalf("batch2 expected inserted=1 skipped=1, got inserted=%d skipped=%d", ins2, skip2)
+	}
+
+	// Batch 3: verify radio-column & inline-radio-column dedup symmetry
+	batch3 := [][]any{
+		{"6201", "2026-11-09 22:52:02", "E12345678", "伦敦（请注意有领区限制的签证，法签没有领区限制）", "有预计出行日期，但没有购买机票，酒店等: 2027.1.3"},
+	}
+	ins3, skip3 := insertMatchedRecords(noworryFormName, header, batch3, fieldValues, 1, true, []int{3, 4})
+	if ins3 != 0 || skip3 != 1 {
+		t.Fatalf("batch3 radio/inline-radio dedup expected inserted=0 skipped=1, got inserted=%d skipped=%d", ins3, skip3)
+	}
+}
+
+func TestRealMikeXlsxIfPresent(t *testing.T) {
+	const path = "../NoWorry英国申根签申请人信息表（必填）-YMEp-表单反馈导出_2026-12-08.xlsx"
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		t.Skip("optional local MikeCRM export file not present")
+	}
+	setupTestDB(t)
+	if _, err := seedNoworryForm(true); err != nil {
+		t.Fatalf("seedNoworryForm failed: %v", err)
+	}
+
+	rawHeader, data, err := analyzeXlsx(buf)
+	if err != nil {
+		t.Fatalf("analyzeXlsx failed: %v", err)
+	}
+	matchForm, matchNum, matchIDs := matchTargetForm(rawHeader)
+	if matchForm != noworryFormName || matchNum != 40 {
+		t.Fatalf("expected match %q with 40 columns, got %q (%d)", noworryFormName, matchForm, matchNum)
+	}
+
+	headerRows := make([]Row, len(rawHeader))
+	for i, h := range rawHeader {
+		headerRows[i] = Row{"field": h}
+	}
+
+	// col 1 = 提交时间, col 20 = 护照号码
+	ins1, skip1 := insertMatchedRecords(noworryFormName, headerRows, data, matchIDs, 1, true, []int{20, 1})
+	if ins1 != 62 || skip1 != 0 {
+		t.Fatalf("first import expected inserted=62 skipped=0, got inserted=%d skipped=%d", ins1, skip1)
+	}
+
+	// Re-import the exact same file: must insert 0 and skip all 62!
+	ins2, skip2 := insertMatchedRecords(noworryFormName, headerRows, data, matchIDs, 1, true, []int{20, 1})
+	if ins2 != 0 || skip2 != 62 {
+		t.Fatalf("second import expected inserted=0 skipped=62, got inserted=%d skipped=%d", ins2, skip2)
+	}
+}

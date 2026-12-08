@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -59,6 +60,10 @@ func registerRoutes() {
 }
 
 func main() {
+	seedFlag := flag.Bool("seed-noworry", false, "Seed the NoWorry Schengen visa form and exit")
+	seedForce := flag.Bool("force", false, "Recreate the seeded form if it already exists")
+	flag.Parse()
+
 	loadDotEnv(".env")
 	loadDotEnv("../.env")
 	loadDotEnv("../../.env")
@@ -73,6 +78,15 @@ func main() {
 		log.Fatalf("JSONL migration failed: %v", err)
 	}
 	loadSettings()
+
+	if *seedFlag {
+		entryID, err := seedNoworryForm(*seedForce)
+		if err != nil {
+			log.Fatalf("Seed failed: %v", err)
+		}
+		fmt.Printf("Fill URL: http://localhost:%d/fill?t=%s\n", port, entryID)
+		return
+	}
 
 	// default admin from env (same as the Bun server's initialize)
 	if name, email, password := os.Getenv("ADMIN_NAME"), os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"); name != "" && email != "" && password != "" {
