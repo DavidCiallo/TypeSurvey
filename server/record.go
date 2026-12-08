@@ -16,16 +16,23 @@ func getRecords(itemID string) []Row {
 	return selectRows("records", Row{"item_id": itemID}, selectOpts{skipDeleted: true, reverse: true})
 }
 
-// withFieldNotes copies each row with its note attached, so the fill page and
-// the record list see the same shape without a second lookup.
-func withFieldNotes(rows []Row, notes map[string]string) []Row {
+// withFieldNotes copies each row with its latest note and full notes timeline
+// attached, so the fill page and the record list see the same shape without a
+// second lookup.
+func withFieldNotes(rows []Row, notes map[string]string, noteEntries map[string][]Row) []Row {
 	out := make([]Row, len(rows))
 	for i, row := range rows {
 		next := Row{}
 		for k, v := range row {
 			next[k] = v
 		}
-		next["note"] = notes[asStr(row["field_id"])]
+		fid := asStr(row["field_id"])
+		next["note"] = notes[fid]
+		if entries := noteEntries[fid]; len(entries) > 0 {
+			next["notes"] = entries
+		} else {
+			next["notes"] = []Row{}
+		}
 		out[i] = next
 	}
 	return out
@@ -154,10 +161,17 @@ func recordMatchesSearch(value any, query string) bool {
 // case-insensitive + pinyin search and pagination — semantics copied from
 // record.service getAllRecord.
 func getAllRecord(formName string, page, pageSize int, search string) Row {
+	fields := getFieldList(formName)
 	fieldIDs := map[string]bool{}
-	selectEach("fields", Row{"form_name": formName}, func(field Row) {
-		fieldIDs[asStr(field["id"])] = true
-	})
+	radioLabels := map[string]string{}
+	for _, field := range fields {
+		fid := asStr(field["id"])
+		fieldIDs[fid] = true
+		radios, _ := field["radios"].([]Row)
+		for _, radio := range radios {
+			radioLabels[fid+"\x00"+asStr(radio["id"])] = asStr(radio["radio_name"])
+		}
+	}
 	if len(fieldIDs) == 0 {
 		return Row{"records": []Row{}, "total": 0}
 	}
@@ -211,10 +225,12 @@ func getAllRecord(formName string, page, pageSize int, search string) Row {
 	for _, itemID := range groupOrder {
 		data := groups[itemID]
 		sort.SliceStable(data, func(i, j int) bool { return rowTime(data[i]) > rowTime(data[j]) })
-		recordNote, fieldNotes, noteTime := itemNotes(itemID)
+		recordNoteText, recordNotes, fieldNotes, fieldNoteEntries, noteTime := itemNotes(itemID)
 		sorted = append(sorted, Row{
 			"item_id": itemID, "data": data,
-			"note": recordNote, "field_notes": fieldNotes, "note_time": noteTime,
+			"note": recordNoteText, "notes": recordNotes,
+			"field_notes": fieldNotes, "field_note_entries": fieldNoteEntries,
+			"note_time": noteTime,
 		})
 	}
 	sort.SliceStable(sorted, func(i, j int) bool {
@@ -224,17 +240,57 @@ func getAllRecord(formName string, page, pageSize int, search string) Row {
 		return latestTime(di, sorted[i]) > latestTime(dj, sorted[j])
 	})
 
+	notesMatch := func(entries []Row, query string) bool {
+		for _, e := range entries {
+			if recordMatchesSearch(e["content"], query) || recordMatchesSearch(e["author"], query) || recordMatchesSearch(e["author_email"], query) {
+				return true
+			}
+		}
+		return false
+	}
+
 	filtered := sorted
 	if search != "" {
 		query := strings.ToLower(strings.TrimSpace(search))
 		filtered = []Row{}
 		for _, group := range sorted {
+			matched := false
 			data, _ := group["data"].([]Row)
 			for _, r := range data {
 				if recordMatchesSearch(r["field_value"], query) {
-					filtered = append(filtered, group)
+					matched = true
 					break
 				}
+				// Also match resolved radio option label (including radio_id::extra)
+				fid := asStr(r["field_id"])
+				valStr := asStr(r["field_value"])
+				if sep := strings.Index(valStr, "::"); sep != -1 {
+					if label, ok := radioLabels[fid+"\x00"+valStr[:sep]]; ok && recordMatchesSearch(label, query) {
+						matched = true
+						break
+					}
+				} else if label, ok := radioLabels[fid+"\x00"+valStr]; ok && recordMatchesSearch(label, query) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if recNotes, _ := group["notes"].([]Row); notesMatch(recNotes, query) {
+					matched = true
+				}
+			}
+			if !matched {
+				if fne, _ := group["field_note_entries"].(map[string][]Row); fne != nil {
+					for _, entries := range fne {
+						if notesMatch(entries, query) {
+							matched = true
+							break
+						}
+					}
+				}
+			}
+			if matched {
+				filtered = append(filtered, group)
 			}
 		}
 	}
@@ -256,12 +312,18 @@ func getAllRecord(formName string, page, pageSize int, search string) Row {
 		for _, group := range filtered[start:end] {
 			data, _ := group["data"].([]Row)
 			fieldNotes, _ := group["field_notes"].(map[string]string)
+			fieldNoteEntries, _ := group["field_note_entries"].(map[string][]Row)
 			note, _ := group["note"].(string)
+			recNotes, _ := group["notes"].([]Row)
+			if recNotes == nil {
+				recNotes = []Row{}
+			}
 			out = append(out, Row{
 				"item_id": group["item_id"],
 				"code":    codeGenerate(asStr(group["item_id"])),
 				"note":    note,
-				"data":    withFieldNotes(data, fieldNotes),
+				"notes":   recNotes,
+				"data":    withFieldNotes(data, fieldNotes, fieldNoteEntries),
 			})
 		}
 	}
@@ -383,15 +445,99 @@ func recordSubmit(c *Ctx) (any, error) {
 // record is one row per field, so no real field ever claims this id.
 const recordNoteFieldID = "__record_note__"
 
+// parseNoteEntries extracts the multi-entry follow-up timeline from a record
+// row, transparently upgrading any legacy single-string `note` field into a
+// one-element timeline so existing notes are never lost.
+func parseNoteEntries(row Row) []Row {
+	if row == nil {
+		return []Row{}
+	}
+	out := []Row{}
+	if rawArr, ok := row["notes"].([]any); ok {
+		for _, item := range rawArr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			content := strings.TrimSpace(asStr(m["content"]))
+			if content == "" {
+				continue
+			}
+			id := asStr(m["id"])
+			if id == "" {
+				id = nanoID(8)
+			}
+			out = append(out, Row{
+				"id":           id,
+				"content":      content,
+				"author":       asStr(m["author"]),
+				"author_email": asStr(m["author_email"]),
+				"create_time":  asInt64(m["create_time"]),
+			})
+		}
+	} else if rawRows, ok := row["notes"].([]Row); ok {
+		for _, m := range rawRows {
+			content := strings.TrimSpace(asStr(m["content"]))
+			if content == "" {
+				continue
+			}
+			out = append(out, Row{
+				"id":           asStr(m["id"]),
+				"content":      content,
+				"author":       asStr(m["author"]),
+				"author_email": asStr(m["author_email"]),
+				"create_time":  asInt64(m["create_time"]),
+			})
+		}
+	} else if legacy := strings.TrimSpace(asStr(row["note"])); legacy != "" {
+		t := asInt64(row["update_time"])
+		if t == 0 {
+			t = asInt64(row["create_time"])
+		}
+		out = append(out, Row{
+			"id":           "legacy",
+			"content":      legacy,
+			"author":       "",
+			"author_email": "",
+			"create_time":  t,
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return asInt64(out[i]["create_time"]) > asInt64(out[j]["create_time"])
+	})
+	return out
+}
+
+func latestNoteText(entries []Row) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return asStr(entries[0]["content"])
+}
+
+func resolveNoteAuthor(auth string) (string, string) {
+	email := getIdentifyByVerify(auth)
+	if email == "" {
+		return "", ""
+	}
+	if acc := getAccountByEmail(email); acc != nil {
+		if name := strings.TrimSpace(asStr(acc["name"])); name != "" {
+			return name, email
+		}
+	}
+	return email, email
+}
+
 func recordNote(c *Ctx) (any, error) {
-	if getIdentifyByVerify(c.Auth) == "" {
+	authorName, authorEmail := resolveNoteAuthor(c.Auth)
+	if authorEmail == "" {
 		return nil, throwErr("Unauthorized")
 	}
 	itemID := c.Str("item_id")
 	if itemID == "" {
 		return nil, throwErr("参数错误")
 	}
-	note := c.Str("note")
+	note := strings.TrimSpace(c.Str("note"))
 	if note == "" {
 		return nil, throwErr("备注不能为空")
 	}
@@ -401,35 +547,84 @@ func recordNote(c *Ctx) (any, error) {
 	if fieldID == "" || fieldID == "null" {
 		fieldID = recordNoteFieldID
 	}
+
+	entry := Row{
+		"id":           nanoID(8),
+		"content":      note,
+		"author":       authorName,
+		"author_email": authorEmail,
+		"create_time":  nowMillis(),
+	}
+
 	rows := selectRows("records", Row{"item_id": itemID, "field_id": fieldID}, selectOpts{skipDeleted: true, limit: 1})
 	if len(rows) > 0 {
-		updateRows("records", Row{"id": asStr(rows[0]["id"])}, Row{"note": note})
-		return Row{"item_id": itemID, "field_id": fieldID, "note": note}, nil
+		entries := append([]Row{entry}, parseNoteEntries(rows[0])...)
+		updateRows("records", Row{"id": asStr(rows[0]["id"])}, Row{"note": note, "notes": entries})
+		return Row{"item_id": itemID, "field_id": fieldID, "note": note, "notes": entries}, nil
 	}
-	row := insertRow("records", Row{"item_id": itemID, "field_id": fieldID, "field_value": "", "note": note})
-	return Row{"item_id": itemID, "field_id": fieldID, "note": asStr(row["note"])}, nil
+	entries := []Row{entry}
+	insertRow("records", Row{"item_id": itemID, "field_id": fieldID, "field_value": "", "note": note, "notes": entries})
+	return Row{"item_id": itemID, "field_id": fieldID, "note": note, "notes": entries}, nil
 }
 
-func itemNotes(itemID string) (string, map[string]string, int64) {
-	notes := map[string]string{}
+func recordNoteDel(c *Ctx) (any, error) {
+	if getIdentifyByVerify(c.Auth) == "" {
+		return nil, throwErr("Unauthorized")
+	}
+	itemID := c.Str("item_id")
+	noteID := c.Str("note_id")
+	if itemID == "" || noteID == "" {
+		return nil, throwErr("参数错误")
+	}
+	fieldID := c.Str("field_id")
+	if fieldID == "" || fieldID == "null" {
+		fieldID = recordNoteFieldID
+	}
+	rows := selectRows("records", Row{"item_id": itemID, "field_id": fieldID}, selectOpts{skipDeleted: true, limit: 1})
+	if len(rows) == 0 {
+		return Row{"item_id": itemID, "field_id": fieldID, "note": "", "notes": []Row{}}, nil
+	}
+	kept := []Row{}
+	for _, e := range parseNoteEntries(rows[0]) {
+		if asStr(e["id"]) == noteID {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	latest := latestNoteText(kept)
+	updateRows("records", Row{"id": asStr(rows[0]["id"])}, Row{"note": latest, "notes": kept})
+	return Row{"item_id": itemID, "field_id": fieldID, "note": latest, "notes": kept}, nil
+}
+
+func itemNotes(itemID string) (string, []Row, map[string]string, map[string][]Row, int64) {
+	fieldNotes := map[string]string{}
+	fieldNoteEntries := map[string][]Row{}
 	recordNoteText := ""
+	recordNotes := []Row{}
 	var noteTime int64
 	selectEach("records", Row{"item_id": itemID}, func(row Row) {
-		note := asStr(row["note"])
-		if note == "" {
+		entries := parseNoteEntries(row)
+		if len(entries) == 0 {
 			return
 		}
+		latest := latestNoteText(entries)
 		if asStr(row["field_id"]) == recordNoteFieldID {
-			recordNoteText = note
-			noteTime = asInt64(row["update_time"])
+			recordNoteText = latest
+			recordNotes = entries
+			noteTime = asInt64(entries[0]["create_time"])
+			if noteTime == 0 {
+				noteTime = asInt64(row["update_time"])
+			}
 			if noteTime == 0 {
 				noteTime = asInt64(row["create_time"])
 			}
 			return
 		}
-		notes[asStr(row["field_id"])] = note
+		fid := asStr(row["field_id"])
+		fieldNotes[fid] = latest
+		fieldNoteEntries[fid] = entries
 	})
-	return recordNoteText, notes, noteTime
+	return recordNoteText, recordNotes, fieldNotes, fieldNoteEntries, noteTime
 }
 
 func recordAll(c *Ctx) (any, error) {

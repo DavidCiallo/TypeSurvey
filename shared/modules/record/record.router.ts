@@ -4,6 +4,7 @@ import {
     RecordAllRequest, RecordAllResponse,
     RecordDeleteRequest, RecordDeleteResponse,
     RecordNoteRequest, RecordNoteResponse,
+    RecordNoteDeleteRequest, RecordNoteDeleteResponse,
 } from "./record.interface";
 
 export const recordRoutes = {
@@ -14,4 +15,5 @@ export const recordRoutes = {
     all: { path: "/all", request: {} as RecordAllRequest, response: {} as RecordAllResponse, apikey: true },
     del: { path: "/del", request: {} as RecordDeleteRequest, response: {} as RecordDeleteResponse },
     note: { path: "/note", request: {} as RecordNoteRequest, response: {} as RecordNoteResponse },
+    noteDel: { path: "/note/del", request: {} as RecordNoteDeleteRequest, response: {} as RecordNoteDeleteResponse },
 } as const;

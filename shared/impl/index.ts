@@ -1,9 +1,10 @@
 import { FormFieldEntity, FormTheme } from "../modules/form/form.entity";
 import { FormFieldRadioEntity } from "../modules/radio/radio.entity";
 import { RecordEntity } from "../modules/record/record.entity";
+import { NoteEntry } from "../modules/record/record.interface";
 import { FieldType } from "./field";
 
-export type { FormTheme };
+export type { FormTheme, NoteEntry };
 
 export class FormFieldImpl implements Omit<FormFieldEntity, "create_time" | "update_time" | "delete_time"> {
     id: string;
@@ -84,6 +85,7 @@ export class RecordImpl
     field_id: string;
     field_value: number | string | boolean;
     note?: string;
+    notes?: NoteEntry[];
     create_time: number;
     update_time: number | null;
     constructor(record: RecordEntity) {
