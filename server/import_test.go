@@ -246,3 +246,74 @@ func TestFollowUpNotesAndSearch(t *testing.T) {
 		t.Fatalf("expected 1 legacy note left after delete, got %+v", delRes)
 	}
 }
+
+func TestSameBrowserDraftReuseAndCrossFormIsolation(t *testing.T) {
+	setupTestDB(t)
+	t.Setenv("SECRET", "draft-test-secret")
+	initCrypto()
+
+	entryA, err := seedNoworryForm(true)
+	if err != nil {
+		t.Fatalf("seedNoworryForm failed: %v", err)
+	}
+	entryB, ok := createField(Row{
+		"form_name": "另一张测试表", "field_name": "姓名", "field_type": "text",
+		"required": false, "disabled": false,
+	})
+	if !ok || entryB == "" {
+		t.Fatalf("failed to create second form")
+	}
+
+	// 1. First visit on Form A (fresh browser)
+	h1Any, err := recordHistory(&Ctx{Body: map[string]any{"id": entryA}})
+	if err != nil {
+		t.Fatalf("first visit failed: %v", err)
+	}
+	h1 := h1Any.(Row)
+	itemA := asStr(h1["item_id"])
+	codeA := asStr(h1["code"])
+
+	// 2. Refresh / second tab on Form A BEFORE typing anything -> must reuse exact same item_id!
+	h2Any, err := recordHistory(&Ctx{Body: map[string]any{"id": entryA, "item_id": itemA, "code": codeA}})
+	if err != nil {
+		t.Fatalf("second visit before typing failed: %v", err)
+	}
+	h2 := h2Any.(Row)
+	if asStr(h2["item_id"]) != itemA {
+		t.Fatalf("expected unused draft item_id %q to be reused, got %q", itemA, h2["item_id"])
+	}
+
+	// 3. User types a field on Form A, then closes and revisits Form A -> same item_id + saved record restored!
+	fieldsA := getFieldList(noworryFormName)
+	var nameFID string
+	for _, f := range fieldsA {
+		if asStr(f["field_name"]) == "申请人中文姓名" {
+			nameFID = asStr(f["id"])
+			break
+		}
+	}
+	if _, err := recordSubmit(&Ctx{Body: map[string]any{"item_id": itemA, "field_id": nameFID, "field_value": "王五"}}); err != nil {
+		t.Fatalf("recordSubmit failed: %v", err)
+	}
+	h3Any, err := recordHistory(&Ctx{Body: map[string]any{"id": entryA, "item_id": itemA, "code": codeA}})
+	if err != nil {
+		t.Fatalf("revisit after typing failed: %v", err)
+	}
+	h3 := h3Any.(Row)
+	if asStr(h3["item_id"]) != itemA {
+		t.Fatalf("expected item_id %q on revisit, got %q", itemA, h3["item_id"])
+	}
+	if recs := h3["records"].([]Row); len(recs) != 1 || asStr(recs[0]["field_value"]) != "王五" {
+		t.Fatalf("expected restored record 王五, got %+v", recs)
+	}
+
+	// 4. Passing Form A's item_id against Form B must NOT leak Form A's record; it mints a separate item_id for Form B!
+	hBAny, err := recordHistory(&Ctx{Body: map[string]any{"id": entryB, "item_id": itemA, "code": codeA}})
+	if err != nil {
+		t.Fatalf("visit Form B failed: %v", err)
+	}
+	hB := hBAny.(Row)
+	if asStr(hB["item_id"]) == itemA {
+		t.Fatalf("Form B must not reuse Form A's populated item_id %q", itemA)
+	}
+}

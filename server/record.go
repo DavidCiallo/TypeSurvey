@@ -392,9 +392,13 @@ func recordHistory(c *Ctx) (any, error) {
 		return nil, throwErr("表单不存在")
 	}
 
-	// 2. stored_item_id 可用且属于同一个 form → 恢复该 item 的草稿
+	// 2. stored_item_id 可用且属于同一个 form（或尚未写入任何字段的已签发 item_id）→ 复用同一份草稿
 	if jsTruthy(c.Value("item_id")) && code == codeGenerate(storedItemID) {
 		draft := getRecords(storedItemID)
+		if len(draft) == 0 {
+			return Row{"form_name": urlFormName, "form_theme": getFormTheme(urlFormName), "item_id": storedItemID, "code": code,
+				"fields": getFieldList(urlFormName), "records": []Row{}}, nil
+		}
 		// The note row is not a field, so the form has to be read off a field row.
 		var formFieldID string
 		for _, r := range draft {
